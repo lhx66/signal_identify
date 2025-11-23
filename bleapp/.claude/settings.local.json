@@ -1,0 +1,36 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -m py_compile main.py)",
+      "Bash(python -m py_compile \"E:\\software\\bleapp\\main.py\")",
+      "Bash(python test_data.py)",
+      "Bash(pip install pyinstaller)",
+      "Bash(dir)",
+      "Bash(pyinstaller --onefile --windowed --name=\"FPGA示波器控制台\" main.py)",
+      "Bash(dir dist)",
+      "Bash(dir /s)",
+      "Bash(pip show:*)",
+      "Bash(python -m pip:*)",
+      "Bash(where:*)",
+      "Bash(findstr:*)",
+      "Bash(dir:*)",
+      "Bash(.venvScriptspython.exe -m pip show pyaudio)",
+      "Bash(.venvScriptspython.exe -m pip show whisper)",
+      "Bash(.venvScriptspython.exe -m pip show pypinyin)",
+      "Bash(.venvScriptspython.exe -m pip show openai-whisper)",
+      "Bash(.venv/Scripts/python.exe -m pip show:*)",
+      "Bash(python -m site:*)",
+      "Bash(python:*)",
+      "Bash(C:UserslhxAppDataLocalProgramsPythonPython38python.exe -m pip show scikit-learn)",
+      "Bash(\"C:\\Users\\lhx\\AppData\\Local\\Programs\\Python\\Python38\\python.exe\" -m pip show scikit-learn)",
+      "Bash(\"C:\\Users\\lhx\\AppData\\Local\\Programs\\Python\\Python38\\python.exe\":*)",
+      "Bash(\"C:\\Users\\lhx\\AppData\\Local\\Programs\\Python\\Python38\\python.exe\" -m pip show numpy bleak pyaudio pypinyin openai-whisper)",
+      "Bash(\"C:\\Users\\lhx\\AppData\\Local\\Programs\\Python\\Python38\\python.exe\" -m PyInstaller --onefile --windowed --name=\"FPGA示波器控制台\" main.py)",
+      "Bash(\"C:\\Users\\lhx\\AppData\\Local\\Programs\\Python\\Python38\\python.exe\" -m PyInstaller --onefile --windowed --name=\"FPGA示波器控制台\" --clean main.py)",
+      "Bash(\"C:\\Users\\lhx\\AppData\\Local\\Programs\\Python\\Python38\\python.exe\" --version)",
+      "Bash(\"C:\\Users\\lhx\\AppData\\Local\\Programs\\Python\\Python38\\python.exe\" -m pip show numpy bleak pyaudio pypinyin openai-whisper scikit-learn)"
+    ],
+    "deny": [],
+    "ask": []
+  }
+}
