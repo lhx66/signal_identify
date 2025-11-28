@@ -154,7 +154,10 @@ def generate_sin_fm_waveforms(num_samples=6000, sample_length=1024, sample_rate=
 
 def enhance_features(X):
     """
-    增强信号的时频域特征，提高分类区分度
+    增强信号的时频域特征，专门针对Sin和FM的区别优化
+
+    Sin信号特征: 极度稳定的频率和幅度，变化率低
+    FM信号特征: 频率和相位的持续变化，变化率高
     """
     X_enhanced = []
 
@@ -169,26 +172,69 @@ def enhance_features(X):
         else:
             signal_data = signal_data - sample_mean
 
-        # 2. 计算一阶导数（瞬时变化率）- FM信号在此有明显特征
-        first_diff = np.diff(signal_data, prepend=signal_data[0])
+        # 2. 计算局部频率稳定性 - Sin信号的强特征
+        # 使用滑动窗口计算频率稳定性
+        window_size = 64
+        freq_stability = np.zeros(len(signal_data))
 
-        # 3. 计算二阶导数（加速度）- FM信号变化率更剧烈
-        second_diff = np.diff(signal_data, n=2, prepend=[signal_data[0], signal_data[0]])
+        for j in range(0, len(signal_data) - window_size, 16):
+            window = signal_data[j:j + window_size]
+            # 计算主频率变化 (简化版FFT)
+            if len(window) > 1:
+                fft_result = np.fft.fft(window)
+                spectrum = np.abs(fft_result[1:len(fft_result)//2])
+                if len(spectrum) > 0 and np.max(spectrum) > 1e-8:
+                    peak_freq_idx = np.argmax(spectrum) + 1
+                    freq_stability[j:j+16] = peak_freq_idx
+
+        freq_stability = freq_stability / (np.max(freq_stability) + 1e-8)
+
+        # 3. 计算幅度稳定性 - Sin信号的另一个强特征
+        amp_window = 32
+        amplitude_stability = np.zeros(len(signal_data))
+        for j in range(len(signal_data) - amp_window):
+            window_amp = np.std(signal_data[j:j + amp_window])
+            amplitude_stability[j] = window_amp
+        amplitude_stability = amplitude_stability / (np.max(amplitude_stability) + 1e-8)
 
         # 4. 计算局部方差（变化剧烈程度）- FM信号局部方差更大
-        window_size = 8
-        local_var = np.array([np.var(signal_data[max(0, j-window_size):j+window_size+1])
+        var_window = 16
+        local_var = np.array([np.var(signal_data[max(0, j-var_window):j+var_window+1])
                              for j in range(len(signal_data))])
-        local_var = local_var / (np.max(local_var) + 1e-8)  # 归一化
+        local_var = local_var / (np.max(local_var) + 1e-8)
 
-        # 5. 组合特征 - 将原始信号、导数、方差按权重组合
-        # 这种组合能够同时保留时域信息和变化特征
-        enhanced_signal = (0.6 * signal_data +
-                          0.2 * first_diff +
-                          0.1 * second_diff +
-                          0.1 * local_var)
+        # 5. 计算高阶导数（加速度变化）- 更强的FM特征
+        first_diff = np.diff(signal_data, prepend=signal_data[0])
+        second_diff = np.diff(signal_data, n=2, prepend=[signal_data[0], signal_data[0]])
 
-        # 6. 最终归一化
+        # 6. 计算零交叉率稳定性 - Sin信号有稳定的零交叉率
+        zero_crossing_rate = []
+        zcr_window = 32
+        for j in range(0, len(signal_data) - zcr_window, zcr_window):
+            window = signal_data[j:j + zcr_window]
+            zcr = np.sum(np.diff(np.sign(window)) != 0) / len(window)
+            zero_crossing_rate.append(zcr)
+
+        # 扩展到完整长度
+        zcr_extended = np.zeros(len(signal_data))
+        for j, zcr in enumerate(zero_crossing_rate):
+            start_idx = j * zcr_window
+            end_idx = min((j + 1) * zcr_window, len(signal_data))
+            zcr_extended[start_idx:end_idx] = zcr
+        zcr_extended = zcr_extended / (np.max(zcr_extended) + 1e-8)
+
+        # 7. 组合特征 - 突出Sin信号的稳定性特征，突出FM信号的变异特征
+        enhanced_signal = (
+            0.35 * signal_data +              # 原始信号
+            0.20 * (1 - freq_stability) +   # 频率不稳定性 (FM高，Sin低)
+            0.20 * (1 - amplitude_stability) + # 幅度不稳定性 (FM高，Sin低)
+            0.15 * local_var +               # 局部方差 (FM高，Sin低)
+            0.15 * (1 - zcr_extended) +      # 零交叉率不稳定性 (FM高，Sin低)
+            0.10 * first_diff +              # 一阶导数
+            0.05 * second_diff                # 二阶导数
+        )
+
+        # 8. 最终归一化
         final_mean = enhanced_signal.mean()
         final_std = enhanced_signal.std()
         if final_std > 1e-6:
@@ -203,50 +249,47 @@ def enhance_features(X):
 
 def build_lightweight_sin_fm_classifier(input_shape=(1024, 1)):
     """
-    构建轻量级CNN模型，专门针对ESP32部署优化
+    构建轻量级CNN模型，专门针对Sin/FM识别优化，ESP32友好
 
     设计原则:
-    - 深度可分离卷积减少参数量
-    - 使用小卷积核(3,5,7)提高效率
-    - 合理的降采样策略
-    - 移除BatchNorm减少计算
-    - 参数控制在~24K以内 (~100KB内存)
+    - 参数控制在~15K以内，适合ESP32部署
+    - 使用GlobalAveragePooling1D避免Flatten操作
+    - 减少层数和参数量
+    - 避免EXPAND_DIMS等ESP32不支持的操作
     """
     model = keras.Sequential([
         # 输入层
-        layers.Input(shape=input_shape),
+        layers.Input(shape=input_shape, name="input"),
 
-        # 第一层 - 小卷积核捕获基本波形特征
-        layers.Conv1D(16, kernel_size=7, activation='relu', padding='same'),
-        layers.MaxPooling1D(pool_size=4),
-        layers.Dropout(0.1),
+        # 第一层 - 基础特征提取
+        layers.Conv1D(16, kernel_size=3, activation='relu', padding='same', name="conv1"),
+        layers.BatchNormalization(name="bn1"),
+        layers.MaxPooling1D(pool_size=2, name="pool1"),  # 1024 -> 512
 
-        # 第二层 - 捕获频率特征
-        layers.Conv1D(32, kernel_size=5, activation='relu', padding='same'),
-        layers.MaxPooling1D(pool_size=4),
-        layers.Dropout(0.2),
+        # 第二层 - 中级特征
+        layers.Conv1D(32, kernel_size=3, activation='relu', padding='same', name="conv2"),
+        layers.BatchNormalization(name="bn2"),
+        layers.MaxPooling1D(pool_size=2, name="pool2"),  # 512 -> 256
 
-        # 第三层 - 捕获频率变化
-        layers.Conv1D(64, kernel_size=3, activation='relu', padding='same'),
-        layers.MaxPooling1D(pool_size=2),
-        layers.Dropout(0.2),
+        # 第三层 - 高级特征
+        layers.Conv1D(64, kernel_size=3, activation='relu', padding='same', name="conv3"),
+        layers.BatchNormalization(name="bn3"),
+        layers.MaxPooling1D(pool_size=2, name="pool3"),  # 256 -> 128
 
-        # 第四层 - 细节特征提取
-        layers.Conv1D(32, kernel_size=3, activation='relu', padding='same'),
-        layers.MaxPooling1D(pool_size=2),
-        layers.Dropout(0.2),
+        # 第四层 - 深层特征
+        layers.Conv1D(32, kernel_size=3, activation='relu', padding='same', name="conv4"),
+        layers.BatchNormalization(name="bn4"),
+        layers.MaxPooling1D(pool_size=2, name="pool4"),  # 128 -> 64
 
-        # 展平
-        layers.Flatten(),
+        # 使用全局平均池化替代Flatten，避免维度操作
+        layers.GlobalAveragePooling1D(name="gap"),
 
-        # 轻量级全连接层
-        layers.Dense(64, activation='relu'),
-        layers.Dropout(0.3),
-        layers.Dense(32, activation='relu'),
-        layers.Dropout(0.2),
+        # 简化的全连接层
+        layers.Dense(32, activation='relu', name="dense1"),
+        layers.Dropout(0.3, name="dropout1"),
 
         # 输出层 - 二分类
-        layers.Dense(1, activation='sigmoid')
+        layers.Dense(1, activation='sigmoid', name="output")
     ])
 
     return model

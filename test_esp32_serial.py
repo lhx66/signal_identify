@@ -33,9 +33,9 @@ def generate_test_waveform(waveform_type, sample_length=1024, sample_rate=65e6):
     """
 
     # 参数设置
-    freq = 1e6  # 1MHz测试频率
+    freq = 2e4  # 1MHz测试频率
     phase = 0
-    adc_center = 2047.5
+    adc_center = 1900
     adc_amplitude = 1800
     noise_level = 30
 
@@ -379,7 +379,7 @@ def main():
 
             # 等待ESP32完成处理，间隔800ms
             print(f"等待800ms后进行下一次测试...")
-            time.sleep(0.8)
+            time.sleep(3)
 
         print("\n" + "=" * 70)
         print("连续测试完成！")

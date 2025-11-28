@@ -91,7 +91,7 @@ class OscilloscopeController:
         # 波形显示相关
         self.waveform_data = []  # 存储当前帧的波形数据
         self.waveform_packets = {}  # 存储接收到的波形包 {packet_num: data}
-        self.expected_packets = 128  # 期望的包总数 (2048/16=128)
+        self.expected_packets = 128  # 期望的包总数 (2048/16=128包)
         self.waveform_receiving = False  # 是否正在接收一帧波形
 
         self.setup_modern_ui()
@@ -1324,22 +1324,27 @@ class OscilloscopeController:
         """处理波形数据包"""
         try:
             # 检查数据包格式: [0xBB] [包号] [16字节数据]
-            if len(data) < 18 or data[0] != 0xBB:
+            if len(data) != 18 or data[0] != 0xBB:  # 1+1+16=18字节
                 return
 
             packet_num = data[1]
-            wave_data = data[2:18]  # 16字节数据
+            wave_data = data[2:18]  # 固定16字节数据
+
+            # 调试信息：显示接收到的包信息
+            print(f"[调试] 接收包 #{packet_num}, 数据长度: {len(wave_data)}, 总包长: {len(data)}字节")
 
             # 如果是包0，开始新的一帧，清除之前的数据
             if packet_num == 0:
                 self.waveform_packets = {0: wave_data}
                 self.waveform_receiving = True
                 self.waveform_status_label.config(text=f"接收波形数据... 1/{self.expected_packets}")
+                print(f"[调试] 开始新帧，期望接收 {self.expected_packets} 个包")
             elif self.waveform_receiving and packet_num < self.expected_packets:
                 # 添加到当前帧的包集合
                 self.waveform_packets[packet_num] = wave_data
                 received_count = len(self.waveform_packets)
                 self.waveform_status_label.config(text=f"接收波形数据... {received_count}/{self.expected_packets}")
+                print(f"[调试] 已接收 {received_count}/{self.expected_packets} 个包")
 
                 # 检查是否接收完所有包
                 if len(self.waveform_packets) == self.expected_packets:
@@ -1362,10 +1367,15 @@ class OscilloscopeController:
                 else:
                     return  # 如果缺少包就放弃这一帧
 
+            # 确保数据长度正确（应该正好是2048字节）
+            if len(full_data) < 2048:
+                # 数据不完整，放弃这一帧
+                return
+
             # 转换为1024个12位ADC值（小端格式）
             self.waveform_data = []
-            for i in range(0, len(full_data), 2):
-                if i + 1 < len(full_data):
+            for i in range(0, 2048, 2):  # 确保只处理前2048字节
+                if i + 1 < 2048:
                     # 小端格式：低字节在前
                     low_byte = full_data[i]
                     high_byte = full_data[i + 1]

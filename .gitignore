@@ -1,0 +1,52 @@
+# Build directories and files
+bleapp/build/
+bleapp/dist/
+*.exe
+*.spec
+*.toc
+*.pkg
+*.pyz
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Model files (large files)
+*.keras
+*.tflite
+*.pkl
+*.h5
+*.pt
+
+# Large datasets and training files
+*_training_data*.csv
+fpga_training_data_enhanced.csv
+
+# Visualizations
+*.png
+*.jpg
+*.jpeg
+sin_fm_visualizations/
+
+# Compressed archives
+*.rar
+*.zip
+*.tar.gz
+
+# IDE files
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.tmp
+*.temp
+
+# Claude settings
+.claude/settings.local.json

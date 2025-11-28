@@ -14,6 +14,11 @@
 // ========================================
 // 系统头文件 - 必须最先包含
 // ========================================
+
+// 调试输出控制宏
+#define DEBUG_UART0 false   // true: 启用UART0调试信息, false: 禁用
+
+// ========================================
 #include <Arduino.h>
 #include <cstring>
 
@@ -32,6 +37,12 @@
 #include <tflm_esp32.h>
 #include <eloquent_tinyml.h>
 
+// Sin/FM频谱分析器
+#include "sin_fm_spectral_analyzer.h"
+
+// ArduinoFFT库 - 可能需要手动添加库路径
+#include "arduinoFFT.h"
+
 // ========================================
 // BLE配置
 // ========================================
@@ -42,8 +53,12 @@
 // ========================================
 // TensorFlow Lite 配置
 // ========================================
-#define ARENA_SIZE 140000
-#define TF_NUM_OPS 20
+#define ARENA_SIZE 140000   // 使用更大的内存空间以满足模型需求
+
+// ========================================
+// Sin/FM频谱分析器配置
+// ========================================
+// 无需额外内存配置，频谱分析器非常轻量级
 
 // ========================================
 // 系统状态定义（移除模式区分，所有功能常驻运行）
@@ -99,8 +114,11 @@
 // 系统状态标志
 volatile bool systemInitialized = false;  // 系统初始化完成标志
 
-// TensorFlow模型
-Eloquent::TF::Sequential<TF_NUM_OPS, ARENA_SIZE> tf;
+// TensorFlow模型 - 移除操作符数量限制
+Eloquent::TF::Sequential<30, ARENA_SIZE> tf;  // 增加最大操作符数量
+
+// Sin/FM频谱分析器实例
+SinFmSpectralAnalyzer sinFmAnalyzer;
 
 // 波形识别数据缓冲区
 // 1024个样本，每个样本2字节（12位ADC，范围0-4095）
@@ -121,7 +139,7 @@ bool oldDeviceConnected = false;
 // 波形数据BLE转发相关
 volatile bool waveformDataReady = false;   // 波形数据准备转发标志
 unsigned long lastWaveformTime = 0;         // 上次波形接收时间
-const unsigned long WAVEFORM_MIN_INTERVAL = 1000; // 波形转发最小间隔1秒
+const unsigned long WAVEFORM_MIN_INTERVAL = 300; // 波形转发最小间隔0.2秒
 
 // UART缓冲区（用于命令模式透传）
 #define UART_BUFFER_SIZE 512
@@ -157,10 +175,22 @@ SemaphoreHandle_t serialMutex;
 // ========================================
 void flushUARTBuffer();
 void resetWaveformReceiver();
-void forwardUART0toFPGA();
+void forwardUART2toUART1();
+void receiveWaveformData();
+void processWaveform();
 
 // 波形数据BLE转发相关函数
 void forwardWaveformDataToBLE();
+
+// 初始化函数
+bool initTensorFlow();
+void initBLE();
+
+// Sin/FM模型初始化
+bool initSinFmTensorFlow();
+
+// Sin/FM二级识别函数
+int classifySinFm(float* sampleBuffer, float* outConfidence);
 
 // ========================================
 // BLE回调类
@@ -257,9 +287,6 @@ void bleTask(void *parameter) {
     // UART2到UART1转发（始终运行）
     forwardUART2toUART1();
 
-    // UART0命令转发到FPGA
-    forwardUART0toFPGA();
-
     // 常驻监控波形数据
     receiveWaveformData();
 
@@ -311,6 +338,12 @@ void waveformTask(void *parameter) {
 void setup() {
   // 初始化串口0（用于调试输出）
   Serial.begin(115200);
+
+#if DEBUG_UART0
+  Serial.println("[调试] UART0调试信息已启用");
+#else
+  Serial.println("[信息] UART0调试信息已禁用");
+#endif
   delay(2000);
 
   Serial.println("ESP32波形识别系统启动...");
@@ -329,6 +362,15 @@ void setup() {
 
   if (!tfInitialized) {
     Serial.println("[错误] TensorFlow初始化失败");
+  }
+
+  // 初始化Sin/FM频谱分析器
+  bool sinFmAnalyzerInitialized = initSinFmTensorFlow();
+
+  if (!sinFmAnalyzerInitialized) {
+    Serial.println("[错误] Sin/FM频谱分析器初始化失败");
+  } else {
+    Serial.println("[成功] Sin/FM频谱分析器初始化成功");
   }
 
   // 初始化BLE
@@ -374,19 +416,21 @@ bool initTensorFlow() {
   tf.setNumInputs(kModelInputSize);
   tf.setNumOutputs(kModelOutputSize);
 
-  // 添加所需操作符
+  // 添加主模型需要的操作符，只使用ESP32 TFLM支持的操作符
   tf.resolver.AddConv2D();
   tf.resolver.AddMaxPool2D();
   tf.resolver.AddReshape();
-  tf.resolver.AddExpandDims();
-  tf.resolver.AddMul();
-  tf.resolver.AddAdd();
+  tf.resolver.AddExpandDims();  // 添加EXPAND_DIMS操作符支持
+  tf.resolver.AddMul();  // 添加MUL操作符支持
+  tf.resolver.AddAdd();  // 添加ADD操作符支持
+  tf.resolver.AddSub();  // 添加SUB操作符支持
   tf.resolver.AddFullyConnected();
   tf.resolver.AddSoftmax();
+  tf.resolver.AddRelu();
   tf.resolver.AddQuantize();
   tf.resolver.AddDequantize();
-  tf.resolver.AddRelu();
-  tf.resolver.AddRelu6();
+  tf.resolver.AddMean();  // 添加Mean操作符支持
+  tf.resolver.AddStridedSlice();  // 添加StridedSlice操作符支持
 
   // 初始化模型
   if (!tf.begin(Eloquent::TinyML::Models::waveform_model).isOk()) {
@@ -401,7 +445,7 @@ bool initTensorFlow() {
 // ========================================
 void initBLE() {
   
-  BLEDevice::init("ESP32-智能示波器");
+  BLEDevice::init("ESP32-智能示波器2");
 
   BLEServer *pServer = BLEDevice::createServer();
   pServer->setCallbacks(new MyServerCallbacks());
@@ -441,36 +485,6 @@ void initBLE() {
 }
 
 
-// ========================================
-// 命令模式：将UART0（调试串口）数据转发到FPGA
-// ========================================
-void forwardUART0toFPGA() {
-  // 不需要互斥锁，因为只读取Serial，不访问Serial1
-  if (Serial.available() > 0) {
-    uint8_t buffer[64];  // 小缓冲区，用于手动命令
-    int bytesRead = 0;
-
-    // 读取可用数据（最多64字节）
-    while (Serial.available() > 0 && bytesRead < 64) {
-      buffer[bytesRead++] = Serial.read();
-      delayMicroseconds(100);  // 等待更多数据
-    }
-
-    if (bytesRead > 0) {
-      // 转发到UART1（FPGA）
-      if (xSemaphoreTake(serialMutex, 100 / portTICK_PERIOD_MS)) {
-        Serial1.write(buffer, bytesRead);
-        Serial1.flush();
-        xSemaphoreGive(serialMutex);
-
-        // 减少调试信息：注释掉详细转发提示
-        // Serial.print("[UART0->FPGA] 发送 ");
-        // Serial.print(bytesRead);
-        // Serial.println(" 字节");
-      }
-    }
-  }
-}
 
 // ========================================
 // UART2转发到UART1（串口透传功能）
@@ -584,14 +598,8 @@ void sendWaveformResult(int predictedClass, float confidence) {
     return;
   }
 
-  // FM信号映射：如果识别为FM信号（类别5），则映射为正弦波（类别0）
-  if (predictedClass == 5) {  // FM调制波
-    Serial.println("[调试] 检测到FM信号，映射为正弦波");
-    predictedClass = 0;       // 映射为正弦波
-  }
-
   // 将类别转换为1-7 (原来是0-6)
-  uint8_t waveformClass = predictedClass + 1;  // 1=正弦, 2=方波, 3=三角, 4=锯齿, 5=AM调制, 7=脉冲波
+  uint8_t waveformClass = predictedClass + 1;  // 1=正弦, 2=方波, 3=三角, 4=锯齿, 5=AM调制, 6=FM调制, 7=脉冲波
 
   // 将置信度转换为0-10000 (如99.87% = 9987)
   uint16_t confidenceInt = (uint16_t)(confidence * 10000.0);
@@ -605,7 +613,7 @@ void sendWaveformResult(int predictedClass, float confidence) {
   // 计算校验和
   uint8_t checksum = len ^ cmd ^ waveformClass ^ confH ^ confL;
 
-  // 波形类别名称（移除FM调制，保留7个类别但FM映射为正弦波后不会用到）
+  // 波形类别名称（包含FM调制）
   const char* waveformNames[] = {"正弦波", "方波", "三角波", "锯齿波", "AM调制", "FM调制", "脉冲波"};
 
   // 安全获取波形名称，防止数组越界
@@ -718,8 +726,50 @@ void processWaveform() {
     return;
   }
 
-  // 发送识别结果（使用FPGA协议格式）
-  sendWaveformResult(predictedClass, maxProb);
+  // 二级识别：如果主模型识别为正弦波(0)或FM调制(5)，使用频谱分析进一步区分
+  float finalConfidence = maxProb;
+  int finalClass = predictedClass;
+
+  if (predictedClass == 0 || predictedClass == 5) {  // 主模型识别为正弦波或FM调制波
+    float sinFmConfidence;
+    int sinFmResult = classifySinFm(sampleBuffer, &sinFmConfidence);
+
+    #if DEBUG_UART0
+    Serial.print("[调试] 主模型识别为");
+    Serial.print(predictedClass == 0 ? "正弦波" : "FM调制波");
+    Serial.print(" → 频谱分析结果: ");
+    Serial.print(sinFmResult == 0 ? "纯正弦波" : "FM调制波");
+    Serial.print(" 置信度: ");
+    Serial.print(sinFmConfidence * 100.0, 1);
+    Serial.println("%");
+#else
+    Serial.print("[二级识别] 主模型识别为");
+    Serial.print(predictedClass == 0 ? "正弦波" : "FM调制波");
+    Serial.print(" → 频谱分析结果: ");
+    Serial.print(sinFmResult == 0 ? "纯正弦波" : "FM调制波");
+    Serial.print(" 置信度: ");
+    Serial.print(sinFmConfidence * 100.0, 1);
+    Serial.println("%");
+#endif
+
+    // 如果Sin/FM频谱分析置信度足够高，使用其结果
+    if (sinFmConfidence >= 0.5) {
+      if (sinFmResult == 1) {  // 确认为FM调制波
+        finalClass = 5;  // FM调制波编号为5（对应最终编号6）
+        //finalConfidence = sinFmConfidence;
+        Serial.println("[二级识别] ✅ 最终确认为FM调制波");
+      } else {  // 确认为纯正弦波
+        finalClass = 0;  // 正弦波编号为0（对应最终编号1）
+        //finalConfidence = sinFmConfidence;
+        Serial.println("[二级识别] ✅ 最终确认为纯正弦波");
+      }
+    } else {
+      Serial.println("[二级识别] ❌ 频谱分析置信度不足，保持主模型结果");
+    }
+  }
+
+  // 发送最终识别结果（使用FPGA协议格式）
+  sendWaveformResult(finalClass, finalConfidence);
 }
 
 // ========================================
@@ -794,9 +844,11 @@ void forwardWaveformDataToBLE() {
     pWaveformCharacteristic->setValue(bleData, sizeof(bleData));
     pWaveformCharacteristic->notify();
 
+  #if DEBUG_UART0
     Serial.print("[调试] 发送波形数据包 #");
     Serial.print(packetNum);
     Serial.println("完成");
+  #endif
 
     // 包间延迟，避免BLE拥塞
     vTaskDelay(10 / portTICK_PERIOD_MS);  // 10ms延迟
@@ -804,3 +856,39 @@ void forwardWaveformDataToBLE() {
 
   Serial.println("[调试] 波形数据分片转发完成");
 }
+
+// ========================================
+// Sin/FM模型初始化
+// ========================================
+bool initSinFmTensorFlow() {
+  // 频谱分析器不需要复杂初始化
+  // 已经在构造函数中完成初始化
+  Serial.println("Sin/FM频谱分析器初始化完成");
+  return true;
+}
+
+// ========================================
+// Sin/FM二级识别函数（使用频谱分析）
+// ========================================
+int classifySinFm(float* sampleBuffer, float* outConfidence) {
+  // 使用频谱分析器识别Sin/FM
+  SignalClassification result = sinFmAnalyzer.identifySignal(sampleBuffer);
+
+  // 设置置信度
+  if (outConfidence) {
+    *outConfidence = result.confidence;
+  }
+
+  // 返回结果：0=正弦波(SINE), 1=FM调制波(FM), 其他=正弦波
+  switch (result.type) {
+    case SIGNAL_SINE:
+      return 0;
+    case SIGNAL_FM:
+      return 1;
+    default:
+      // 不可靠结果，返回正弦波作为默认值
+      if (outConfidence) *outConfidence = 0.5f;
+      return 0;
+  }
+}
+
