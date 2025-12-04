@@ -14,7 +14,11 @@
       "Bash(where:*)",
       "Bash(pip uninstall:*)",
       "Bash(pip install:*)",
-      "Bash(tar:*)"
+      "Bash(tar:*)",
+      "Bash(g++:*)",
+      "Bash(./test_compatibility:*)",
+      "Bash(find:*)",
+      "Bash(arduino-cli compile:*)"
     ],
     "deny": [],
     "ask": []

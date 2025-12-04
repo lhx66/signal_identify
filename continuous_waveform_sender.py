@@ -24,13 +24,13 @@ import sys
 # ========================================
 # 配置参数 - 修改这里来选择波形类型
 # ========================================
-WAVEFORM_TYPE = 0  # 要发送的波形类型(0-6)
+WAVEFORM_TYPE = 2  # 要发送的波形类型(0-6)
                     # 0: 正弦波    1: 方波    2: 三角波    3: 锯齿波
                     # 4: AM调制波  5: FM调制波  6: 脉冲波
 
 SEND_INTERVAL = 0.5  # 发送间隔（秒）
 WAVEFORM_AMPLITUDE = 1800  # 波形振幅
-WAVEFORM_FREQUENCY = 1e5  # 波形频率（20kHz适合实际测试）
+WAVEFORM_FREQUENCY = 5e4  # 波形频率（20kHz适合实际测试）
 NOISE_LEVEL = 30  # 噪声水平
 PHASE_SHIFT_PER_FRAME = 0.1  # 每帧相位偏移系数（0=不偏移，显示稳定波形）
 

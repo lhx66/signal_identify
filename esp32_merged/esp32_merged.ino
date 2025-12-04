@@ -22,6 +22,10 @@
 #include <Arduino.h>
 #include <cstring>
 
+// FreeRTOS / Semaphore
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+
 // ========================================
 // 蓝牙通信相关头文件 - 在TensorFlow之前包含
 // ========================================
@@ -94,7 +98,7 @@
 // ========================================
 // UART1引脚配置（与FPGA通信）
 // ========================================
-#define UART1_TX_PIN 15  // UART1 发送引脚
+#define UART1_TX_PIN 13  // UART1 发送引脚
 #define UART1_RX_PIN 14  // UART1 接收引脚
 
 // ========================================
@@ -129,6 +133,11 @@ uint16_t adcBuffer[kModelInputSize];  // 存储ADC值（0-4095）
 uint8_t byteBuffer[kTotalInputBytes];
 int bytesReceived = 0;
 bool dataReady = false;
+
+// ---------- 新增：保护发送缓存的互斥与发送快照 ----------
+SemaphoreHandle_t waveformMutex = NULL;                 // 发送缓存互斥
+static uint8_t sendBuffer[kTotalInputBytes];            // 发送时使用的快照缓存（接收到完整帧后 memcpy 到这里）
+// --------------------------------------------------
 
 // BLE相关
 BLECharacteristic* pCharacteristic;
@@ -176,6 +185,7 @@ SemaphoreHandle_t serialMutex;
 void flushUARTBuffer();
 void resetWaveformReceiver();
 void forwardUART2toUART1();
+void forwardUART0toUART1();
 void receiveWaveformData();
 void processWaveform();
 
@@ -287,6 +297,9 @@ void bleTask(void *parameter) {
     // UART2到UART1转发（始终运行）
     forwardUART2toUART1();
 
+    // UART0到UART1转发（始终运行）
+    forwardUART0toUART1();
+
     // 常驻监控波形数据
     receiveWaveformData();
 
@@ -310,6 +323,7 @@ void waveformTask(void *parameter) {
       if (!deviceConnected || (currentTime - lastBLECommandTime) > 100) {
           // 直接处理波形数据，不使用互斥锁
         // dataReady和byteBuffer只在这里被重置，不会有竞争条件
+        Serial.println("[TRACE] waveformTask: dataReady true -> processWaveform()");
         processWaveform();
 
         // 转发波形数据到BLE
@@ -344,7 +358,7 @@ void setup() {
 #else
   Serial.println("[信息] UART0调试信息已禁用");
 #endif
-  delay(2000);
+  delay(1000);
 
   Serial.println("ESP32波形识别系统启动...");
 
@@ -356,6 +370,10 @@ void setup() {
 
   // 创建互斥锁
   serialMutex = xSemaphoreCreateMutex();
+  waveformMutex = xSemaphoreCreateMutex();
+  if (!waveformMutex) {
+    Serial.println("[错误] waveformMutex 创建失败");
+  }
 
   // 初始化TensorFlow模型
   bool tfInitialized = initTensorFlow();
@@ -518,46 +536,73 @@ void forwardUART2toUART1() {
 }
 
 // ========================================
+// UART0转发到UART1（串口透传功能）
+// ========================================
+void forwardUART0toUART1() {
+  // 检查UART0是否有数据（排除调试输出）
+  if (Serial.available() > 0) {
+    uint8_t buffer[256];  // 缓冲区
+    int bytesRead = 0;
+
+    // 读取所有可用数据（最多256字节）
+    while (Serial.available() > 0 && bytesRead < 256) {
+      buffer[bytesRead++] = Serial.read();
+      delayMicroseconds(100);  // 等待更多数据
+    }
+
+    if (bytesRead > 0) {
+      // 转发到UART1
+      if (xSemaphoreTake(serialMutex, 100 / portTICK_PERIOD_MS)) {
+        Serial1.write(buffer, bytesRead);
+        Serial1.flush();
+        xSemaphoreGive(serialMutex);
+
+        // 调试输出（可选，可以注释掉以减少干扰）
+        // Serial.print("[UART0->UART1] 转发 ");
+        // Serial.print(bytesRead);
+        // Serial.println(" 字节");
+      }
+    }
+  }
+}
+
+// ========================================
 // 波形识别模式：接收UART波形数据（带帧头帧尾）
 // ========================================
 void receiveWaveformData() {
-  // 检查接收频率限制
   unsigned long currentTime = millis();
   if (currentTime - lastWaveformTime < WAVEFORM_MIN_INTERVAL) {
-    // 频率过高，丢弃数据
-    while (Serial1.available() > 0) {
-      Serial1.read();
-    }
+    // 频率过高，暂不处理新帧，直接返回（避免盲目清空串口导致半帧丢失）
     return;
   }
 
-  // 不使用互斥锁，直接接收数据
-  // dataReady标志只在波形任务中被重置，所以不会有竞争条件
   while (Serial1.available() > 0) {
     uint8_t inByte = Serial1.read();
 
     switch (rxState) {
       case WAIT_HEADER1:
-        // 等待帧头第一字节 0xAA
         if (inByte == WAVEFORM_FRAME_HEADER1) {
           rxState = WAIT_HEADER2;
         }
         break;
 
       case WAIT_HEADER2:
-        // 等待帧头第二字节 0x55
         if (inByte == WAVEFORM_FRAME_HEADER2) {
           rxState = RECEIVING_DATA;
           waveformBytesReceived = 0;
         } else {
-          // 不是0x55，重新开始
           rxState = WAIT_HEADER1;
         }
         break;
 
       case RECEIVING_DATA:
-        // 接收2048字节数据
-        byteBuffer[waveformBytesReceived++] = inByte;
+        if (waveformBytesReceived < kTotalInputBytes) {
+          byteBuffer[waveformBytesReceived++] = inByte;
+        } else {
+          // 防止溢出：如果超长则重置状态避免覆盖
+          rxState = WAIT_HEADER1;
+          waveformBytesReceived = 0;
+        }
 
         if (waveformBytesReceived >= kTotalInputBytes) {
           rxState = WAIT_TAIL;
@@ -565,16 +610,23 @@ void receiveWaveformData() {
         break;
 
       case WAIT_TAIL:
-        // 验证帧尾 0x0D
         if (inByte == WAVEFORM_FRAME_TAIL) {
-          // 完整帧接收成功
-          dataReady = true;
-          lastWaveformTime = millis();
+          // 完整帧接收成功 —— 将接收缓存复制到发送快照（sendBuffer），使用互斥保护
+          if (waveformMutex && xSemaphoreTake(waveformMutex, 100 / portTICK_PERIOD_MS)) {
+            memcpy(sendBuffer, byteBuffer, kTotalInputBytes);
+            waveformDataReady = true;
+            xSemaphoreGive(waveformMutex);
+          } else {
+            // 若无法获得互斥，仍然标记 dataReady 但不复制（防止丢失通知）
+            Serial.println("[警告] waveformMutex 取不到，无法复制发送快照，本帧可能被覆盖");
+            waveformDataReady = false;
+          }
 
-          // 设置波形数据准备转发标志
-          waveformDataReady = true;
+          // **关键修复：设置 dataReady，让 waveformTask 开始处理该帧**
+          dataReady = true;
+
+          lastWaveformTime = millis();
         } else {
-          // 帧尾错误，丢弃数据
           Serial.print("[错误] 帧尾错误，期望 0x0D，收到 0x");
           Serial.println(inByte, HEX);
         }
@@ -810,10 +862,8 @@ void resetWaveformReceiver() {
 }
 
 // ========================================
-// 波形数据BLE转发功能实现
+// 波形数据BLE转发功能实现（已修改，使用 sendBuffer 快照）
 // ========================================
-
-// 转发波形数据到BLE（分片传输）
 void forwardWaveformDataToBLE() {
   Serial.println("[调试] 开始分片转发波形数据到BLE");
   Serial.print("[调试] deviceConnected: ");
@@ -829,18 +879,37 @@ void forwardWaveformDataToBLE() {
   Serial.print("[调试] 总包数: ");
   Serial.println(WAVEFORM_BLE_TOTAL_PACKETS);
 
-  // 分片发送2048字节数据
+  // 为避免在整个发送过程中长时间持有互斥，我们先短暂取互斥把 sendBuffer 复制到 localSend（堆分配），然后释放互斥
+  uint8_t *localSend = (uint8_t *)pvPortMalloc(kTotalInputBytes);
+  if (!localSend) {
+    Serial.println("[错误] 无法分配本地发送缓存，跳过波形发送");
+    return;
+  }
+
+  bool copied = false;
+  if (waveformMutex && xSemaphoreTake(waveformMutex, 200 / portTICK_PERIOD_MS)) {
+    memcpy(localSend, sendBuffer, kTotalInputBytes);
+    xSemaphoreGive(waveformMutex);
+    copied = true;
+  } else {
+    Serial.println("[错误] 无法获取 waveformMutex 以复制发送缓存，跳过波形发送");
+  }
+
+  if (!copied) {
+    vPortFree(localSend);
+    return;
+  }
+
+  // 分片发送 kTotalInputBytes（基于 WAVEFORM_BLE_DATA_SIZE）
   for (uint16_t packetNum = 0; packetNum < WAVEFORM_BLE_TOTAL_PACKETS; packetNum++) {
     // 构建数据包：[0xBB] [包号] [16字节数据]
     uint8_t bleData[18];  // 1字节帧头 + 1字节包号 + 16字节数据
     bleData[0] = WAVEFORM_BLE_HEADER;
     bleData[1] = (uint8_t)packetNum;  // 包号（0-127）
 
-    // 复制16字节数据
     uint16_t dataOffset = packetNum * WAVEFORM_BLE_DATA_SIZE;
-    memcpy(&bleData[2], &byteBuffer[dataOffset], WAVEFORM_BLE_DATA_SIZE);
+    memcpy(&bleData[2], &localSend[dataOffset], WAVEFORM_BLE_DATA_SIZE);
 
-    // 发送数据包
     pWaveformCharacteristic->setValue(bleData, sizeof(bleData));
     pWaveformCharacteristic->notify();
 
@@ -853,6 +922,9 @@ void forwardWaveformDataToBLE() {
     // 包间延迟，避免BLE拥塞
     vTaskDelay(10 / portTICK_PERIOD_MS);  // 10ms延迟
   }
+
+  // 释放本地缓存
+  vPortFree(localSend);
 
   Serial.println("[调试] 波形数据分片转发完成");
 }
@@ -891,4 +963,3 @@ int classifySinFm(float* sampleBuffer, float* outConfidence) {
       return 0;
   }
 }
-
